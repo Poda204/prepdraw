@@ -4,7 +4,7 @@ A free web app that runs one extemporaneous speaking practice round the way a to
 choose one, prepare against the clock, give the speech against the clock, score yourself, and keep the round in a
 log. There is no account and no server, nothing is uploaded, and after one visit it works with the Wi-Fi off.
 
-Target address once it is published: https://aariv.me/prepdraw/ (nothing is deployed yet).
+Use it here: https://aariv.xyz/prepdraw/
 
 Prepdraw is an independent practice tool, not affiliated with or endorsed by UIL, the NSDA or TFA.
 
