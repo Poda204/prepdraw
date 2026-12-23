@@ -44,6 +44,13 @@ export async function click(page, selector) {
   if (!ok) throw new Error(`nothing to click at ${selector}`);
 }
 
+/** Clicks the middle of an element with the mouse, so focus moves as it does for a person (`click` above moves none). */
+export async function mouseClick(page, selector) {
+  const at = await page.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  if (!at) throw new Error(`nothing to click at ${selector}`);
+  for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
+}
+
 export async function wait(page, expression, timeoutMs = 10000) {
   const t0 = Date.now();
   for (;;) {
@@ -92,6 +99,7 @@ export async function shiftRound(page, ms) {
 /** Reloads the page (a same-address goto with a hash would not reload) and waits for the app. */
 export async function reload(page) {
   const loaded = page.waitFor('Page.loadEventFired', { timeoutMs: 20000 });
+  loaded.catch(() => undefined); // awaited below, unless the reload itself fails first
   await page.send('Page.reload', {});
   await loaded;
   return ready(page);

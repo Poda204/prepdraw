@@ -4,7 +4,7 @@ import { CACHE_PREFIX, DB_NAME, PREFIX, StoreError, isQuotaError, keeper, kvStor
 import { emptyBallot, makeRoundRecord, setScore } from '../src/engine/ballot.js';
 import { createTimer, start } from '../src/engine/clock.js';
 import { getPreset } from '../src/engine/formats.js';
-import { parseTopics } from '../src/engine/bank.js';
+import { LIMITS, mergeTopics, parseTopics } from '../src/engine/bank.js';
 import { fakeCaches, fakeIndexedDB, fakeLocalStorage } from './helpers/fake-storage.js';
 import { loadFormats } from './helpers/formats.js';
 
@@ -23,6 +23,77 @@ function round(i, extra = {}) {
     ...extra,
   });
 }
+
+/** A round in progress as the page saves it, small enough to read here. */
+const live = (id, startedAt, more = {}) => ({ v: 1, id, phase: 'prep', startedAt, timer: null, ...more });
+
+test('each tab keeps its own round in progress, and a reload brings back the one that tab had', async () => {
+  const storage = fakeLocalStorage();
+  const tabs = [fakeLocalStorage(), fakeLocalStorage()];
+  const open = (i) => openStore({ storage, session: tabs[i], indexedDB: null });
+  const one = await open(0);
+  const two = await open(1);
+  one.current.set(live('r1', '2027-01-05T10:00:00.000Z'));
+  two.current.set(live('r2', '2027-01-05T10:05:00.000Z'));
+  one.current.set(live('r1', '2027-01-05T10:00:00.000Z', { outline: 'typed after the other deal' }));
+  assert.equal((await open(0)).current.get().outline, 'typed after the other deal');
+  assert.equal((await open(1)).current.get().id, 'r2');
+  assert.deepEqual(one.current.ids().sort(), ['r1', 'r2']);
+  // A tab that ends its round leaves the other one alone, and so does a tab that never had one.
+  two.current.clear();
+  (await openStore({ storage, session: fakeLocalStorage(), indexedDB: null })).current.clear();
+  assert.equal((await open(0)).current.get().id, 'r1');
+  // Dealing again in one tab replaces that tab's round; nothing is left over.
+  one.current.set(live('r3', '2027-01-05T10:10:00.000Z'));
+  assert.deepEqual(one.current.ids(), ['r3']);
+  one.current.clear();
+  assert.deepEqual(one.current.ids(), []);
+});
+
+test('a new tab takes up the newest round left behind, and finished rounds are not brought back', async () => {
+  const storage = fakeLocalStorage();
+  const open = (session = fakeLocalStorage()) => openStore({ storage, session, indexedDB: null });
+  (await open()).current.set(live('r1', '2027-01-05T10:00:00.000Z'));
+  (await open()).current.set(live('r2', '2027-01-05T10:05:00.000Z'));
+  assert.equal((await open()).current.get((r) => r.id === 'r2').id, 'r1', 'r2 is in the log already');
+  assert.deepEqual((await open()).current.ids(), ['r1'], 'and its saved copy is gone');
+  // The round is shared while two tabs have a copy of it, and each copy counts on its own.
+  const both = [await open(), await open()];
+  for (const s of both) s.current.set(live('r9', '2027-01-05T09:00:00.000Z'));
+  assert.deepEqual(both.map((s) => s.current.shared('r9')), [true, true]);
+  both[0].current.clear();
+  assert.equal(both[1].current.shared('r9'), false);
+  both[1].current.clear();
+  // The round moved to the new tab. A tab that still has it on screen is told, and saves its own copy again.
+  const session = fakeLocalStorage();
+  const still = await open(session);
+  still.current.set(live('r5', '2027-01-05T11:00:00.000Z', { outline: 'mine' }));
+  const slot = [...Array(storage.length).keys()].map((i) => storage.key(i)).find((k) => storage.getItem(k).includes('mine'));
+  assert.equal(still.current.taken(slot), false);
+  const newer = await open();
+  assert.equal(newer.current.get().id, 'r5');
+  assert.equal(still.current.taken(slot), true);
+  still.current.set(live('r5', '2027-01-05T11:00:00.000Z', { outline: 'mine, and more' }));
+  newer.current.clear();
+  assert.equal((await open(session)).current.get().outline, 'mine, and more', 'ending it in the new tab does not end it here');
+  // After Delete all there is nothing to save again.
+  await newer.wipeAll();
+  assert.equal(still.current.taken(slot), false);
+});
+
+test('with no room to move a round to this tab, it is still the one this tab saves and lets go', async () => {
+  const old = JSON.stringify(live('r1', '2027-01-05T10:00:00.000Z', { outline: 'x'.repeat(200) }));
+  const storage = fakeLocalStorage({ quotaChars: old.length + 100 });
+  storage.setItem(`${PREFIX}current`, old);
+  const session = fakeLocalStorage();
+  const store = await openStore({ storage, session, indexedDB: null });
+  const round = store.current.get();
+  assert.equal(round.id, 'r1');
+  store.current.set({ ...round, phase: 'ballot' });
+  assert.equal((await openStore({ storage, session, indexedDB: null })).current.get().phase, 'ballot');
+  store.current.clear();
+  assert.equal((await openStore({ storage, session, indexedDB: null })).current.get(), null, 'a round that was let go stays gone');
+});
 
 test('with both backends the log lives in IndexedDB and settings in localStorage', async () => {
   const store = await openStore({ storage: fakeLocalStorage(), indexedDB: fakeIndexedDB() });
@@ -111,6 +182,70 @@ test('when the move into the database fails, the fallback rows stay where they a
   assert.equal(storage.getItem('prepdraw:v1:table:rounds'), before, 'nothing was lost');
 });
 
+test('topics move out of the fallback by what they say, not by their id, and one that does not fit stays there', async () => {
+  // Two different questions whose ids collide (test/bank.test.js). The two stores took them in opposite orders.
+  const [one, two] = ['Should the Federal Reserve change vaccine research for veterans?', 'Can Brazil review visa limits during the recession?'];
+  const both = (a, b) => mergeTopics([], parseTopics(`${a}\n${b}`).topics).bank;
+  const storage = fakeLocalStorage();
+  const indexedDB = fakeIndexedDB();
+  await (await openStore({ storage: fakeLocalStorage(), indexedDB })).topics.replace(both(one, two).slice(1)); // `one` was removed
+  await (await openStore({ storage, indexedDB: null })).topics.replace(both(two, one));
+  const store = await openStore({ storage, indexedDB });
+  assert.deepEqual((await store.topics.list()).map((t) => t.text).sort(), [two, one]);
+  assert.deepEqual(store.status.merged, { rounds: 0, topics: 1, waiting: 0 });
+  assert.equal(storage.getItem('prepdraw:v1:table:topics'), null);
+
+  // With room for one more topic, one of two moves; the other is still in the fallback, and the screen is told.
+  await store.topics.replace(Array.from({ length: LIMITS.bankTopics - 1 }, (_, i) => ({ id: `x${i}`, text: `Full ${i}?`, tags: [] })));
+  await (await openStore({ storage, indexedDB: null })).topics.replace(parseTopics('Fits?\nWaits?').topics);
+  const full = await openStore({ storage, indexedDB });
+  assert.deepEqual(full.status.merged, { rounds: 0, topics: 1, waiting: 1 });
+  assert.match(String(full.status.mergeProblem), /still kept/);
+  assert.deepEqual((await (await openStore({ storage, indexedDB: null })).topics.list()).map((t) => t.text), ['Waits?']);
+});
+
+test('a topic added to the fallback while the move is running is not cleared with the rest', async () => {
+  const storage = fakeLocalStorage();
+  const closed = await openStore({ storage, indexedDB: null });
+  await closed.topics.replace(parseTopics('Early?').topics);
+  const indexedDB = fakeIndexedDB();
+  const opening = openStore({ storage, indexedDB });
+  // The database is open and the move has begun once its topics are there to be read.
+  while (!indexedDB._dbs.get(DB_NAME)) await new Promise((ok) => setTimeout(ok, 0));
+  await closed.topics.update((rows) => [...rows, ...parseTopics('Late?').topics]);
+  await (await opening).close();
+  const texts = [...(await (await openStore({ storage: fakeLocalStorage(), indexedDB })).topics.list()), ...(await closed.topics.list())].map((t) => t.text);
+  assert.deepEqual([...new Set(texts)].sort(), ['Early?', 'Late?']);
+});
+
+test('a topic change made in one tab keeps the topics another tab added, in every kind of storage', async () => {
+  const kinds = { database: () => ({ storage: fakeLocalStorage(), indexedDB: fakeIndexedDB() }), 'local storage': () => ({ storage: fakeLocalStorage(), indexedDB: null }) };
+  for (const [kind, make] of Object.entries(kinds)) {
+    const shared = make();
+    const one = await openStore(shared);
+    const two = await openStore(shared);
+    const [first, second, third] = parseTopics('First invented?\nSecond invented?\nThird invented?').topics;
+    await one.topics.update(() => [first, second]);
+    // Both tabs change the bank at the same moment, each knowing nothing of the other's change.
+    const [added, removed] = await Promise.all([one.topics.update((rows) => [...rows, third]), two.topics.update((rows) => rows.filter((t) => t.id !== first.id))]);
+    assert.deepEqual(added.map((t) => t.text).sort(), ['First invented?', 'Second invented?', 'Third invented?'], kind);
+    assert.deepEqual(removed.map((t) => t.text).sort(), ['Second invented?', 'Third invented?'], kind);
+    assert.deepEqual((await one.topics.list()).map((t) => t.text).sort(), ['Second invented?', 'Third invented?'], kind);
+  }
+});
+
+test('a topic change that throws or does not fit leaves the bank as it was, with the reason', async () => {
+  for (const shared of [{ storage: fakeLocalStorage(), indexedDB: fakeIndexedDB({ quotaBytes: 4000 }) }, { storage: fakeLocalStorage({ quotaChars: 4000 }), indexedDB: null }]) {
+    const store = await openStore(shared);
+    await store.topics.update(() => parseTopics('First invented?').topics);
+    const big = parseTopics(Array.from({ length: 300 }, (_, i) => `Bulk invented question ${i}?`).join('\n')).topics;
+    await assert.rejects(store.topics.update((rows) => [...rows, ...big]), (e) => e instanceof StoreError && e.code === 'quota');
+    const own = new RangeError('The change itself says no.');
+    await assert.rejects(store.topics.update(() => { throw own; }), (e) => e === own);
+    assert.deepEqual((await store.topics.list()).map((t) => t.text), ['First invented?']);
+  }
+});
+
 test('replacing the topic bank is all or nothing', async () => {
   const bank = parseTopics('First invented?\nSecond invented?').topics;
   const big = parseTopics(Array.from({ length: 300 }, (_, i) => `Bulk invented question ${i}?`).join('\n')).topics;
@@ -146,6 +281,28 @@ test('with no storage at all everything works for this visit and status says it 
   assert.equal((await store.rounds.list()).length, 1);
   store.settings.set({ a: 1 });
   assert.deepEqual(store.settings.get(), { a: 1 });
+});
+
+test('the storage-full message names only what is kept in the storage that is full, and following it makes room', async () => {
+  // No database: the log and the topics share local storage, and there are no recordings to delete.
+  const shared = { storage: fakeLocalStorage({ quotaChars: 3000 }), indexedDB: null };
+  const store = await openStore(shared);
+  await store.topics.update(() => parseTopics(Array.from({ length: 20 }, (_, i) => `Invented question number ${i}?`).join('\n')).topics);
+  let full = null;
+  for (let i = 1; i <= 20 && !full; i += 1) await store.rounds.add(round(i)).catch((e) => (full = e));
+  assert.equal(full.code, 'quota');
+  assert.doesNotMatch(full.message, /recording/i);
+  assert.match(full.message, /delete old rounds or topics/);
+  await store.topics.update((rows) => rows.slice(0, 1));
+  await store.rounds.add(round(19));
+
+  // With the database open, local storage holds only the settings and the round in progress: deleting rounds or
+  // recordings, which are in the database, would free nothing there.
+  const both = await openStore({ storage: fakeLocalStorage({ quotaChars: 200 }), indexedDB: fakeIndexedDB() });
+  const small = (e) => e.code === 'quota' && !/delete/i.test(e.message) && /settings and the round in progress/.test(e.message);
+  assert.throws(() => both.settings.set({ theme: 'x'.repeat(1000) }), small);
+  assert.throws(() => both.current.set({ v: 1, id: 'r1', notes: 'x'.repeat(1000) }), small);
+  await both.rounds.add(round(1));
 });
 
 test('a full localStorage keeps the old settings and reports the quota', async () => {

@@ -15,13 +15,13 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { build } from '../tools/build.js';
 import { startServer } from '../tools/serve.js';
-import { chromeAvailable, launchChrome, watchPage } from '../tools/e2e/chrome.js';
+import { browserSkip, launchChrome, watchPage } from '../tools/e2e/chrome.js';
 import { click, goto, pageErrors, reload, trapErrors, wait } from '../tools/e2e/app.js';
 import { fakeMicScript } from '../tools/e2e/fake-mic.js';
 import { REPO_ROOT } from './helpers/formats.js';
 import { scratchDir } from './helpers/scratch.js';
 
-const skip = process.env.PREPDRAW_SKIP_BROWSER === '1' ? 'PREPDRAW_SKIP_BROWSER=1' : chromeAvailable() ? false : 'Google Chrome not found';
+const skip = browserSkip();
 const AUTOPLAY = ['--autoplay-policy=no-user-gesture-required'];
 const CHROME_MIC = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', ...AUTOPLAY];
 
@@ -59,8 +59,8 @@ async function toSettings(page) {
   await wait(page, `!document.getElementById('view-settings').hidden`);
 }
 
-/** Deals, chooses, ends prep and starts the speech. */
-async function toSpeech(page) {
+/** Deals, chooses, ends prep and, unless told not to, starts the speech. */
+async function toSpeech(page, { start = true } = {}) {
   await page.evaluate(`location.hash = '#round'`);
   await wait(page, `!document.getElementById('view-round').hidden`);
   if (await page.evaluate(`!document.getElementById('deck-empty').hidden`)) await click(page, '#empty-starter');
@@ -71,7 +71,7 @@ async function toSpeech(page) {
   await wait(page, `!document.getElementById('screen-prep').hidden`);
   await click(page, '#prep-finish');
   await wait(page, `!document.getElementById('screen-speech').hidden`);
-  await click(page, '#speech-start');
+  if (start) await click(page, '#speech-start');
 }
 
 const storedRecordings = (page) =>
@@ -175,6 +175,35 @@ test('a speech is recorded as it goes, plays back on the ballot and in the Log, 
   }
 });
 
+/** Notes, for each recording the page saves, whether its Blob was made from plain bytes only (not from other Blobs). */
+const WATCH_SAVES = `(() => {
+  window.__saves = [];
+  const plain = new WeakSet();
+  window.Blob = new Proxy(Blob, { construct(T, args) { const b = new T(...args); if ((args[0] || []).every((x) => !(x instanceof Blob))) plain.add(b); return b; } });
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value) { if (this.name === 'recordings') window.__saves.push(plain.has(value.blob)); return put.apply(this, arguments); };
+})();`;
+
+test('a recording is saved as one piece of its own bytes each time, never as a Blob made of Blobs', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await open({ init: fakeMicScript() + WATCH_SAVES });
+  try {
+    await toSettings(page);
+    await click(page, '#s-record');
+    await wait(page, `JSON.parse(localStorage.getItem('prepdraw:v1:settings') || '{}').record === true`);
+    await toSpeech(page);
+    await wait(page, 'window.__saves.length === 2');
+    await click(page, '#speech-stop');
+    await wait(page, `!document.getElementById('ballot-audio').hidden`);
+    const saves = await page.evaluate('window.__saves');
+    assert.ok(saves.length >= 3 && saves.every(Boolean), JSON.stringify(saves));
+    const [kept] = await storedRecordings(page);
+    assert.deepEqual({ size: kept.size, type: kept.type, partial: kept.partial }, { size: 44 + 6 * 8000 * 2, type: 'audio/wav', partial: false }, 'all of it, with its type');
+    assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
 test('a reload in the middle of a recorded speech keeps what was recorded and says the recording stopped', { skip, timeout: 90000 }, async () => {
   const { chrome, page } = await open();
   try {
@@ -200,6 +229,74 @@ test('a reload in the middle of a recorded speech keeps what was recorded and sa
     await sleep(9500);
     assert.deepEqual(await storedRecordings(page), []);
     assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: a speech recorded in one never replaces the recording of the same round in the other', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await open();
+  try {
+    await toSettings(page);
+    await click(page, '#s-record');
+    await wait(page, `JSON.parse(localStorage.getItem('prepdraw:v1:settings') || '{}').record === true`);
+    await toSpeech(page, { start: false });
+    // Another tab opens the same round, speaks, and saves it to the log with its recording.
+    const tab = await chrome.openPage();
+    await trapErrors(tab);
+    await tab.send('Page.addScriptToEvaluateOnNewDocument', { source: fakeMicScript() });
+    await goto(tab, `${srv.url}app/`);
+    await click(tab, '#speech-start');
+    await wait(tab, `document.getElementById('speech-rec').dataset.state === 'recording'`);
+    await click(tab, '#speech-stop');
+    await wait(tab, `!document.getElementById('ballot-audio').hidden`);
+    await click(tab, '#ballot-save');
+    await wait(tab, `document.querySelectorAll('#log-rows tr').length === 1`);
+    const [first] = await storedRecordings(tab);
+    // Now the speech is given here too.
+    await click(page, '#speech-start');
+    await wait(page, `document.getElementById('speech-rec').dataset.state === 'recording'`);
+    await sleep(1500);
+    await click(page, '#speech-stop');
+    await wait(page, `!document.getElementById('ballot-audio').hidden`);
+    const both = await storedRecordings(page);
+    assert.equal(both.length, 2);
+    assert.deepEqual(both.find((r) => r.id === first.id), first, 'the logged round has its own recording still');
+    await click(page, '#ballot-save');
+    await wait(page, `!document.getElementById('view-log').hidden`);
+    await reload(page);
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#log-rows button')].filter((b) => b.textContent === 'Listen').length`), 2);
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: a copy that a closed tab left is let go once the round is saved with a recording', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await open();
+  try {
+    await toSettings(page);
+    await click(page, '#s-record');
+    await wait(page, `JSON.parse(localStorage.getItem('prepdraw:v1:settings') || '{}').record === true`);
+    await toSpeech(page, { start: false });
+    const tab = await chrome.openPage();
+    await goto(tab, `${srv.url}app/`);
+    await wait(tab, `!document.getElementById('screen-speech').hidden`);
+    await tab.close();
+    // The closed tab still counts as a copy, so this speech gets an id of its own.
+    await click(page, '#speech-start');
+    await wait(page, `document.getElementById('speech-rec').dataset.state === 'recording'`);
+    await click(page, '#speech-stop');
+    await wait(page, `!document.getElementById('ballot-audio').hidden`);
+    await click(page, '#ballot-save');
+    await wait(page, `document.querySelectorAll('#log-rows tr').length === 1`);
+    const later = await chrome.openPage();
+    await trapErrors(later);
+    await goto(later, `${srv.url}app/`);
+    assert.equal(await later.evaluate(`document.getElementById('screen-setup').hidden`), false, 'the finished round does not come back');
+    assert.deepEqual(await later.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('prepdraw:v1:current'))`), []);
+    assert.equal((await storedRecordings(later)).length, 1, 'the logged round has its recording');
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(later))], []);
   } finally {
     await chrome.close();
   }

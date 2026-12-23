@@ -14,14 +14,14 @@ import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { build } from '../tools/build.js';
 import { startServer } from '../tools/serve.js';
-import { chromeAvailable, launchChrome, watchPage } from '../tools/e2e/chrome.js';
+import { browserSkip, launchChrome, watchPage } from '../tools/e2e/chrome.js';
 import { A11Y_CHECK } from '../tools/e2e/a11y.js';
-import { click, goto, pageErrors, press, reload, shiftRound, trapErrors, wait } from '../tools/e2e/app.js';
+import { click, goto, mouseClick, pageErrors, press, reload, shiftRound, trapErrors, wait } from '../tools/e2e/app.js';
 import { FILE_NOTICES } from '../src/engine/bank.js';
 import { REPO_ROOT } from './helpers/formats.js';
 import { scratchDir } from './helpers/scratch.js';
 
-const skip = process.env.PREPDRAW_SKIP_BROWSER === '1' ? 'PREPDRAW_SKIP_BROWSER=1' : chromeAvailable() ? false : 'Google Chrome not found';
+const skip = browserSkip();
 
 let dir;
 let srv;
@@ -785,6 +785,436 @@ test('Undo after an abandon, with a new deal in between, brings the round back a
     assert.equal(await page.evaluate(`document.getElementById('screen-prep').hidden`), false);
     assert.match(await text(page, 'prep-clock'), /^29:4\d$/, 'the restored prep clock runs');
     assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+/** Deals, chooses the first card and ends prep, so the Speak screen waits for Start speaking. */
+async function toSpeech(page) {
+  if (await page.evaluate(`!document.getElementById('deck-empty').hidden`)) await click(page, '#empty-starter');
+  await wait(page, `!document.getElementById('deal').disabled`);
+  await click(page, '#deal');
+  await wait(page, `document.querySelectorAll('.card:not(:disabled)').length > 0`);
+  await click(page, '.card[data-index="0"]');
+  await wait(page, `!document.getElementById('screen-prep').hidden`);
+  await click(page, '#prep-finish');
+  await wait(page, `!document.getElementById('screen-speech').hidden`);
+}
+
+test('Space starts and stops the speech after a mouse click on Full screen; from the keyboard Full screen stays a button', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const showing = (id) => `!document.getElementById('${id}').hidden`;
+  try {
+    // The Start and Stop buttons both say Space. A mouse click on Full screen must not take the key from them.
+    await toSpeech(page);
+    await mouseClick(page, '#speech-full');
+    await wait(page, '!!document.fullscreenElement');
+    await press(page, ' ');
+    await wait(page, showing('speech-stop'), 3000);
+    await mouseClick(page, '#speech-full');
+    await wait(page, '!document.fullscreenElement');
+    assert.equal(await active(page), 'speech-stop');
+    await press(page, ' ');
+    await wait(page, showing('screen-ballot'), 3000);
+
+    // Reached with Tab, Full screen is an ordinary button: pressing it twice goes in and out, and the speech runs on.
+    await click(page, '#ballot-discard');
+    await wait(page, showing('screen-setup'));
+    await toSpeech(page);
+    await click(page, '#speech-start');
+    await tabTo(page, 'speech-full');
+    await press(page, 'Enter');
+    await wait(page, '!!document.fullscreenElement');
+    assert.equal(await active(page), 'speech-full');
+    await press(page, 'Enter');
+    await wait(page, '!document.fullscreenElement');
+    assert.equal(await page.evaluate(showing('speech-stop')), true, 'the speech is still running');
+    assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+/** Opens Topics, pastes the lines and adds them; `total` is how many topics the bank then has. */
+async function addTopics(page, lines, total) {
+  await page.evaluate(`location.hash = '#topics'`);
+  await wait(page, `!document.getElementById('view-topics').hidden`);
+  await page.evaluate(`document.getElementById('t-paste').value = ${JSON.stringify(lines.join('\n'))}`);
+  await click(page, '#t-add');
+  await wait(page, `document.querySelectorAll('#t-list li').length === ${total}`);
+}
+const listed = (page) => page.evaluate(`[...document.querySelectorAll('#t-list li div > span')].filter((e) => !e.className).map((e) => e.textContent)`);
+
+test('Undo of a removed topic brings that topic back and keeps the topics added in between', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await addTopics(page, ['Invented topic A?', 'Invented topic B?', 'Invented topic C?'], 3);
+    await click(page, '#t-list li:nth-child(2) button');
+    await wait(page, `document.querySelectorAll('#t-list li').length === 2 && !document.getElementById('toast').hidden`);
+    await addTopics(page, ['Invented topic D?'], 3);
+    await click(page, '#toast-undo');
+    await wait(page, `[...document.querySelectorAll('#t-list li')].some((li) => li.textContent.includes('Invented topic B?'))`);
+    assert.deepEqual(await listed(page), ['Invented topic A?', 'Invented topic B?', 'Invented topic C?', 'Invented topic D?']);
+    await reload(page);
+    assert.deepEqual((await listed(page)).sort(), ['Invented topic A?', 'Invented topic B?', 'Invented topic C?', 'Invented topic D?'], 'all four are saved');
+    // When the Undo cannot be saved, the screen says so and the bank stays as it is.
+    await click(page, '#t-list li:first-child button');
+    await wait(page, `document.querySelectorAll('#t-list li').length === 3 && !document.getElementById('toast').hidden`);
+    await page.evaluate(`IDBObjectStore.prototype.put = () => { throw new DOMException('The quota has been exceeded.', 'QuotaExceededError'); }`);
+    await click(page, '#toast-undo');
+    await wait(page, `document.getElementById('t-result').dataset.tone === 'error' && !document.getElementById('t-result').hidden`);
+    assert.equal((await listed(page)).length, 3);
+    assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+/** A second tab on the same profile, on the practice room. */
+async function openSecondTab(chrome) {
+  const tab = await chrome.openPage();
+  await trapErrors(tab);
+  await tab.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  await goto(tab, `${srv.url}app/`);
+  return tab;
+}
+
+test('two tabs: removing a topic in one keeps the topics added in the other', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await addTopics(page, ['Invented topic A?', 'Invented topic B?'], 2);
+    const tab = await openSecondTab(chrome);
+    await addTopics(page, ['Invented topic C?'], 3);
+    await tab.evaluate(`location.hash = '#topics'`);
+    await wait(tab, `document.querySelectorAll('#t-list li').length === 2`);
+    await click(tab, `#t-list button[aria-label="Remove topic: Invented topic A?"]`);
+    await wait(tab, `![...document.querySelectorAll('#t-list li')].some((li) => li.textContent.includes('Invented topic A?'))`);
+    await reload(page);
+    assert.deepEqual((await listed(page)).sort(), ['Invented topic B?', 'Invented topic C?']);
+    assert.deepEqual(await listed(tab), ['Invented topic B?', 'Invented topic C?'], 'the tab that made the change now shows both');
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+// Two different questions whose ids collide (test/bank.test.js), so the second one added gets a number after its id.
+const SAME_ID = ['Should the Federal Reserve change vaccine research for veterans?', 'Can Brazil review visa limits during the recession?'];
+
+test('two tabs: Remove takes out the topic on screen, never another one that has its id now, and Undo returns the same row', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const [one, two] = SAME_ID;
+  const remove = (p, words) => click(p, `#t-list button[aria-label="Remove topic: ${words}"]`);
+  const stored = (p) => p.evaluate(`(async () => { const S = await import(new URL('../js/engine/store.js', location.href).href); const s = await S.openStore({ storage: localStorage, indexedDB }); const t = await s.topics.list(); s.close(); return t.map((x) => [x.text, ...x.tags]).sort(); })()`);
+  try {
+    await addTopics(page, [one, 'Kept?'], 2);
+    const tab = await openSecondTab(chrome);
+    await tab.evaluate(`location.hash = '#topics'`);
+    await wait(tab, `document.querySelectorAll('#t-list li').length === 2`);
+    // Here the topic goes and another takes over its id; the other tab still shows the first one.
+    await remove(page, one);
+    await wait(page, `document.querySelectorAll('#t-list li').length === 1`);
+    await addTopics(page, [two], 2);
+    await remove(tab, one);
+    await wait(tab, `!document.getElementById('toast').hidden`);
+    assert.deepEqual(await stored(page), [[two], ['Kept?']]);
+    assert.equal(await text(tab, 'toast-text'), 'That topic was already gone.');
+    assert.equal(await tab.evaluate(`document.getElementById('toast-undo').hidden`), true, 'there is nothing to undo');
+    assert.deepEqual((await listed(tab)).sort(), [two, 'Kept?'], 'the list is up to date now');
+    // The same question added again with a tag: that is the row removed, and the one Undo brings back.
+    await page.evaluate(`document.getElementById('t-tags').value = 'economy'`);
+    await addTopics(page, ['Kept?'], 2);
+    await remove(tab, 'Kept?');
+    await wait(tab, `document.getElementById('toast-text').textContent === 'Topic removed.'`);
+    await click(tab, '#toast-undo');
+    await wait(tab, `document.querySelectorAll('#t-list li').length === 2`);
+    assert.deepEqual(await stored(page), [[two], ['Kept?', 'economy']]);
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('a topic used lately waits its turn, also when its id has a number after it', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await addTopics(page, SAME_ID, 2);
+    // The second question was the topic of the last round.
+    await page.evaluate(`(async () => {
+      const load = (f) => import(new URL('../js/engine/' + f, location.href).href);
+      const [S, B, F, data] = [await load('store.js'), await load('ballot.js'), await load('formats.js'), (await load('formats-data.js')).default];
+      const s = await S.openStore({ storage: localStorage, indexedDB });
+      await s.rounds.add(B.makeRoundRecord({ id: 'last', at: '2026-10-02T18:00:00Z', preset: F.getPreset(data, 'uil-informative'), topic: ${JSON.stringify(SAME_ID[1])}, prepUsedMs: 1, speechMs: 1, ballot: B.emptyBallot(data.ballot.categories) }));
+      s.close();
+    })()`);
+    await reload(page);
+    await page.evaluate(`location.hash = '#round'`);
+    await click(page, '#format-custom');
+    await page.evaluate(`(() => { const e = document.getElementById('c-draw'); e.value = '1'; e.dispatchEvent(new Event('change')); })()`);
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length === 1`);
+    assert.equal(await page.evaluate(`document.querySelector('.card-text').textContent`), SAME_ID[0]);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: each keeps its own round across a reload, and its outline, whatever the other tab does', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const cards = `[...document.querySelectorAll('.card-text')].map((e) => e.textContent)`;
+  const type = (p, words) => p.evaluate(`(() => { const e = document.getElementById('o-answer'); e.value = ${JSON.stringify(words)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  try {
+    await click(page, '#empty-starter');
+    await wait(page, `!document.getElementById('deal').disabled`);
+    const tab = await openSecondTab(chrome);
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length === 5`);
+    const first = await page.evaluate(cards);
+    await click(tab, '#format-nsda-usx');
+    await click(tab, '#deal');
+    await wait(tab, `document.querySelectorAll('.card:not(:disabled)').length === 3`);
+    const second = await tab.evaluate(cards);
+    await reload(page);
+    assert.deepEqual(await page.evaluate(cards), first, 'the first tab has its own cards back');
+    await reload(tab);
+    assert.deepEqual(await tab.evaluate(cards), second, 'and so has the second');
+    await click(tab, '#change-format');
+    await tab.close();
+
+    // A third tab opens while the round is on screen here: it shows the same round, and pausing or abandoning it there
+    // takes nothing from this tab.
+    await click(page, '.card[data-index="0"]');
+    await wait(page, `!document.getElementById('screen-prep').hidden`);
+    await type(page, 'Yes, for two reasons');
+    const third = await openSecondTab(chrome);
+    assert.equal(await third.evaluate(`document.getElementById('o-answer').value`), 'Yes, for two reasons');
+    await type(page, 'Yes, for three reasons');
+    await click(third, '#prep-pause');
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('o-answer').value`), 'Yes, for three reasons');
+    await click(third, '#prep-abandon');
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('screen-prep').hidden`), false, 'the round is still here');
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(third))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: a round waiting in this tab is still saved when another tab opens it and lets it go', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await click(page, '#empty-starter');
+    await wait(page, `!document.getElementById('deal').disabled`);
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length === 5`);
+    const tab = await openSecondTab(chrome);
+    await wait(tab, `!document.getElementById('screen-draw').hidden`);
+    await click(tab, '#change-format');
+    await wait(tab, `!document.getElementById('screen-setup').hidden`);
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('screen-draw').hidden`), false, 'the cards are still on the table here');
+    // Delete all in the other tab removes every saved round, this tab's too.
+    await click(tab, '#wipe');
+    await wait(tab, `!document.getElementById('wipe-confirm').hidden`);
+    await click(tab, '#wipe-yes');
+    await wait(tab, `!document.getElementById('wipe-result').hidden && document.getElementById('wipe-result').textContent !== ''`, 15000);
+    assert.deepEqual(await tab.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('prepdraw:'))`), []);
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('screen-setup').hidden`), false);
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: starting or abandoning in another tab does not delete the recording of a round that is still open here', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const recordings = `(async () => { const S = await import(new URL('../js/engine/store.js', location.href).href); const s = await S.openStore({ storage: localStorage, indexedDB }); const ids = (await s.recordings.list()).map((r) => r.id); s.close(); return ids; })()`;
+  try {
+    await toSpeech(page);
+    const roundId = await page.evaluate(`(async () => {
+      const S = await import(new URL('../js/engine/store.js', location.href).href);
+      const s = await S.openStore({ storage: localStorage, indexedDB });
+      const roundId = JSON.parse(localStorage.getItem('prepdraw:v1:current')).id;
+      await s.recordings.put({ id: 'rec-' + roundId, roundId, blob: new Blob(['made up'], { type: 'audio/webm' }), mime: 'audio/webm', durationMs: 1000 });
+      s.close();
+      return roundId;
+    })()`);
+    // A second tab lets this round go and deals its own; a third tab then starts up and tidies the recordings.
+    const second = await openSecondTab(chrome);
+    await click(second, '#speech-abandon');
+    await wait(second, `!document.getElementById('screen-setup').hidden`);
+    await page.evaluate(`document.getElementById('speech-start').click()`);
+    await click(second, '#deal');
+    await wait(second, `document.querySelectorAll('.card:not(:disabled)').length > 0`);
+    await openSecondTab(chrome);
+    assert.deepEqual(await page.evaluate(recordings), [`rec-${roundId}`], 'after the third tab started');
+    await new Promise((ok) => setTimeout(ok, 9500));
+    assert.deepEqual(await page.evaluate(recordings), [`rec-${roundId}`], 'after the Undo time of the second tab ran out');
+  } finally {
+    await chrome.close();
+  }
+});
+
+/** Every kept recording's id, read straight from the database. */
+const RECORDINGS = `new Promise((ok, fail) => { const r = indexedDB.open('prepdraw'); r.onerror = () => fail(r.error); r.onsuccess = () => { const q = r.result.transaction('recordings').objectStore('recordings').getAllKeys(); q.onsuccess = () => { r.result.close(); ok(q.result); }; }; })`;
+
+/** Keeps a made-up recording for a round, as an earlier speech would have left it. */
+const putRecording = (page, roundId) =>
+  page.evaluate(`(async () => {
+    const S = await import(new URL('../js/engine/store.js', location.href).href);
+    const s = await S.openStore({ storage: localStorage, indexedDB });
+    await s.recordings.put({ id: 'rec-${roundId}', roundId: '${roundId}', blob: new Blob(['made up'], { type: 'audio/webm' }), mime: 'audio/webm', durationMs: 1000 });
+    s.close();
+  })()`);
+
+/** From the Speak screen to the ballot. */
+async function toBallot(page) {
+  await click(page, '#speech-start');
+  await click(page, '#speech-stop');
+  await wait(page, `!document.getElementById('screen-ballot').hidden`);
+}
+
+test('two tabs: a round saved to the log while another tab is starting keeps its recording', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await toSpeech(page);
+    await toBallot(page);
+    const roundId = await page.evaluate(`JSON.parse(localStorage.getItem('prepdraw:v1:current')).id`);
+    await putRecording(page, roundId);
+    // The second tab has read the log and waits there, before it goes on starting.
+    const tab = await chrome.openPage();
+    await trapErrors(tab);
+    await tab.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => { const getAll = IDBObjectStore.prototype.getAll; let held = false; IDBObjectStore.prototype.getAll = function () {
+        if (this.name === 'rounds' && !held) { held = true; const tx = this.transaction; tx.addEventListener('complete', (e) => { if (window.__goOn) return; e.stopImmediatePropagation(); window.__goOn = () => tx.oncomplete(e); }); }
+        return getAll.apply(this, arguments);
+      }; })();`,
+    });
+    await tab.goto(`${srv.url}app/`);
+    await wait(tab, '!!window.__goOn');
+    await click(page, '#ballot-save');
+    await wait(page, `document.querySelectorAll('#log-rows tr').length === 1`);
+    await tab.evaluate('window.__goOn()');
+    await wait(tab, `document.documentElement.dataset.ready === 'true'`);
+    assert.deepEqual(await page.evaluate(RECORDINGS), [`rec-${roundId}`]);
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: a recording that begins while another tab is starting is kept', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    // This page keeps the recordings busy, so the starting tab has asked for them and waits for the answer.
+    await page.evaluate(`new Promise((ok) => { const r = indexedDB.open('prepdraw'); r.onsuccess = () => {
+      const store = r.result.transaction('recordings', 'readwrite').objectStore('recordings');
+      const spin = () => { if (window.__late) store.put(window.__late); else store.get('none').onsuccess = spin; };
+      spin(); ok();
+    }; })`);
+    const tab = await chrome.openPage();
+    await trapErrors(tab);
+    await tab.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => { const getAll = IDBObjectStore.prototype.getAll; IDBObjectStore.prototype.getAll = function () { if (this.name === 'recordings') window.__asked = true; return getAll.apply(this, arguments); }; })();`,
+    });
+    await tab.goto(`${srv.url}app/`);
+    await wait(tab, 'window.__asked');
+    await page.evaluate(`(() => { localStorage.setItem('prepdraw:v1:current', JSON.stringify({ v: 1, id: 'late' })); window.__late = { id: 'rec-late', roundId: 'late', blob: new Blob(['made up']), mime: 'audio/webm', durationMs: 1 }; })()`);
+    await wait(tab, `document.documentElement.dataset.ready === 'true'`);
+    assert.deepEqual(await page.evaluate(RECORDINGS), ['rec-late']);
+  } finally {
+    await chrome.close();
+  }
+});
+
+const notesIn = (page) => page.evaluate(`document.getElementById('b-notes').value`);
+const typeNotes = (page, words) => page.evaluate(`(() => { const e = document.getElementById('b-notes'); e.value = ${JSON.stringify(words)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+const saveRound = async (page) => {
+  await click(page, '#ballot-save');
+  await wait(page, `!document.getElementById('view-log').hidden`);
+};
+/** What the log holds, read straight from the database. */
+const LOGGED = `new Promise((ok, fail) => { const r = indexedDB.open('prepdraw'); r.onerror = () => fail(r.error); r.onsuccess = () => { const q = r.result.transaction('rounds').objectStore('rounds').getAll(); q.onsuccess = () => { r.result.close(); ok(q.result.map(({ id, notes }) => ({ id, notes }))); }; }; })`;
+
+/** One round with a recording, on the ballot in two tabs, with the notes 'Shared.' in both. */
+async function sameBallotTwice(chrome, page) {
+  await toSpeech(page);
+  await toBallot(page);
+  await typeNotes(page, 'Shared.');
+  const roundId = await page.evaluate(`(() => { const k = 'prepdraw:v1:current'; const r = JSON.parse(localStorage.getItem(k)); r.recording = 'saved'; localStorage.setItem(k, JSON.stringify(r)); return r.id; })()`);
+  await putRecording(page, roundId);
+  await reload(page);
+  const tab = await openSecondTab(chrome);
+  assert.equal(await notesIn(tab), 'Shared.');
+  await wait(page, `Object.keys(localStorage).filter((k) => k.startsWith('prepdraw:v1:current')).length === 2`);
+  return { tab, roundId };
+}
+
+test('two tabs: notes typed on a round that another tab has saved come back after a reload, and saving them keeps both', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    const { tab, roundId } = await sameBallotTwice(chrome, page);
+    await typeNotes(page, 'Typed in the first tab.');
+    await typeNotes(tab, 'Typed in the second tab.');
+    await saveRound(tab);
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('screen-ballot').hidden`), false, 'the ballot is back');
+    assert.equal(await notesIn(page), 'Typed in the first tab.');
+    assert.equal(await text(page, 'toast-text'), 'This round is already in the Log, but this copy is different. Saving it keeps both.');
+    await saveRound(page);
+    const logged = await page.evaluate(LOGGED);
+    assert.deepEqual(logged.map((r) => r.notes).sort(), ['Typed in the first tab.', 'Typed in the second tab.']);
+    assert.equal(logged.find((r) => r.id === roundId).notes, 'Typed in the second tab.', 'the round saved first is as it was');
+    assert.deepEqual(await page.evaluate(RECORDINGS), logged.map((r) => `rec-${r.id}`).sort(), 'and each has the recording');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#log-rows button')].filter((b) => b.textContent === 'Listen').length`), 2);
+    await reload(page);
+    assert.equal(await page.evaluate(`document.querySelectorAll('#log-rows tr').length`), 2);
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: when both save the same round, the second is kept beside the first and says so', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    const { tab } = await sameBallotTwice(chrome, page);
+    await typeNotes(tab, 'Typed in the second tab.');
+    await saveRound(tab);
+    await typeNotes(page, 'Typed in the first tab.');
+    await saveRound(page);
+    assert.deepEqual((await page.evaluate(LOGGED)).map((r) => r.notes).sort(), ['Typed in the first tab.', 'Typed in the second tab.']);
+    assert.equal(await text(page, 'toast-text'), 'Another tab had already saved this round, so the Log now has both copies.');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#log-rows tr').length`), 2, 'both are on screen');
+    assert.deepEqual([...(await pageErrors(page)), ...(await pageErrors(tab))], []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('two tabs: a copy with nothing in it that the log does not have is not brought back, and saving it adds nothing', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    const { tab, roundId } = await sameBallotTwice(chrome, page);
+    await saveRound(tab);
+    await saveRound(page);
+    assert.deepEqual(await page.evaluate(LOGGED), [{ id: roundId, notes: 'Shared.' }], 'the same round twice is one entry');
+    await click(page, `[data-nav="round"]`);
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length > 0`);
+    const third = await openSecondTab(chrome);
+    await wait(page, `Object.keys(localStorage).filter((k) => k.startsWith('prepdraw:v1:current')).length === 2`);
+    await click(third, '.card[data-index="0"]');
+    await wait(third, `!document.getElementById('screen-prep').hidden`);
+    await click(third, '#prep-finish');
+    await toBallot(third);
+    await saveRound(third);
+    await reload(page);
+    assert.equal(await page.evaluate(`document.getElementById('screen-setup').hidden`), false, 'cards nobody chose from are let go');
+    assert.deepEqual(await page.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('prepdraw:v1:current'))`), []);
   } finally {
     await chrome.close();
   }

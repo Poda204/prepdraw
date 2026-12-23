@@ -9,15 +9,43 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
-export const CHROME_PATH = process.env.PREPDRAW_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+/** The names Chrome and Chromium go by on Linux. Google's own package comes first: Ubuntu lets it run its sandbox. */
+const COMMANDS = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+
+/**
+ * Where Chrome is: PREPDRAW_CHROME when it is set, else the Mac app, else the first of COMMANDS in a folder on PATH.
+ * Null when there is none.
+ * @param {{env?: Record<string, string | undefined>, exists?: (path: string) => boolean}} [options]
+ */
+export function findChrome({ env = process.env, exists = existsSync } = {}) {
+  if (env.PREPDRAW_CHROME) return exists(env.PREPDRAW_CHROME) ? env.PREPDRAW_CHROME : null;
+  const folders = (env.PATH || '').split(delimiter).filter(Boolean);
+  return [MAC_CHROME, ...COMMANDS.flatMap((name) => folders.map((folder) => join(folder, name)))].find((path) => exists(path)) || null;
+}
+
+export const CHROME_PATH = findChrome();
 /** Scratch area for throwaway profiles (the build brief names this folder). */
 export const SCRATCH = process.env.PREPDRAW_SCRATCH || (process.platform === 'darwin' ? '/private/tmp/prepdraw-build' : tmpdir());
 
-export function chromeAvailable() {
-  return existsSync(CHROME_PATH);
+const NOT_FOUND = 'Google Chrome not found; set PREPDRAW_CHROME to its path';
+
+/**
+ * The `skip` value of every test that starts Chrome: false to run it, or the reason it is skipped. With
+ * PREPDRAW_REQUIRE_BROWSER=1 (the online checks set it) a missing Chrome is not a reason to skip, so the tests run
+ * and fail instead of passing without being run.
+ * @param {{env?: Record<string, string | undefined>, chrome?: string | null}} [options]
+ * @returns {string | false}
+ */
+export function browserSkip({ env = process.env, chrome = CHROME_PATH } = {}) {
+  if (env.PREPDRAW_REQUIRE_BROWSER === '1') return false;
+  if (env.PREPDRAW_SKIP_BROWSER === '1') return 'PREPDRAW_SKIP_BROWSER=1';
+  return chrome ? false : NOT_FOUND;
 }
+
+const STOPPED = 'Chrome stopped or closed its DevTools connection';
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
@@ -33,6 +61,8 @@ class Cdp {
     this.pending = new Map();
     /** @type {Set<(msg: any) => void>} */
     this.listeners = new Set();
+    /** @type {Set<() => void>} what to call when the connection closes, one for each waitFor still waiting */
+    this.waiters = new Set();
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id !== undefined && this.pending.has(msg.id)) {
@@ -44,9 +74,12 @@ class Cdp {
       }
       for (const fn of this.listeners) fn(msg);
     });
+    this.closed = false;
     ws.addEventListener('close', () => {
-      for (const p of this.pending.values()) p.fail(new Error(`${p.method}: DevTools connection closed`));
+      this.closed = true;
+      for (const p of this.pending.values()) p.fail(new Error(`${p.method}: ${STOPPED}`));
       this.pending.clear();
+      for (const stop of [...this.waiters]) stop();
     });
   }
 
@@ -54,6 +87,8 @@ class Cdp {
   send(method, params = {}, sessionId = undefined) {
     const id = this.nextId++;
     const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    // A command sent after the connection closed would never be answered.
+    if (this.closed) return Promise.reject(new Error(`${method}: ${STOPPED}`));
     return new Promise((ok, fail) => {
       this.pending.set(id, { ok, fail, method });
       this.ws.send(JSON.stringify(msg));
@@ -71,19 +106,27 @@ class Cdp {
    * @param {string} method @param {{sessionId?: string, test?: (params: any) => boolean, timeoutMs?: number}} [options]
    */
   waitFor(method, { sessionId, test = () => true, timeoutMs = 15000 } = {}) {
+    // Nor will an event come after the connection closed.
+    if (this.closed) return Promise.reject(new Error(`${method}: ${STOPPED}`));
     return new Promise((ok, fail) => {
-      const timer = setTimeout(() => {
+      const end = () => {
+        clearTimeout(timer);
         off();
-        fail(new Error(`timed out waiting for ${method}`));
-      }, timeoutMs);
+        this.waiters.delete(stop);
+      };
+      const stop = (why = `${method}: ${STOPPED}`) => {
+        end();
+        fail(new Error(why));
+      };
+      const timer = setTimeout(() => stop(`timed out waiting for ${method}`), timeoutMs);
       const off = this.on((msg) => {
         if (msg.method !== method) return;
         if (sessionId && msg.sessionId !== sessionId) return;
         if (!test(msg.params)) return;
-        clearTimeout(timer);
-        off();
+        end();
         ok(msg.params);
       });
+      this.waiters.add(stop);
     });
   }
 }
@@ -93,7 +136,7 @@ class Cdp {
  * @param {{width?: number, height?: number, extraArgs?: string[], mute?: boolean}} [options]
  */
 export async function launchChrome({ width = 1280, height = 900, extraArgs = [], mute = true } = {}) {
-  if (!chromeAvailable()) throw new Error(`Google Chrome not found at ${CHROME_PATH}`);
+  if (!CHROME_PATH) throw new Error(NOT_FOUND);
   await mkdir(SCRATCH, { recursive: true });
   const profile = await mkdtemp(join(SCRATCH, 'chrome-profile-'));
   const args = [
@@ -192,6 +235,7 @@ export async function launchChrome({ width = 1280, height = 900, extraArgs = [],
         /** Navigates and waits for the load event. @param {string} url */
         async goto(url) {
           const loaded = cdp.waitFor('Page.loadEventFired', { sessionId, timeoutMs: 20000 });
+          loaded.catch(() => undefined); // awaited below, unless the navigation itself fails first
           const r = /** @type {any} */ (await cdp.send('Page.navigate', { url }, sessionId));
           if (r.errorText) throw new Error(`navigation to ${url} failed: ${r.errorText}`);
           await loaded;
@@ -235,6 +279,13 @@ export async function launchChrome({ width = 1280, height = 900, extraArgs = [],
 }
 
 /**
+ * True for the line Chrome logs for each name in the Permissions-Policy header that this build does not know (Chrome on
+ * Linux has no bluetooth, for one). The name is ignored and the rest of the header still applies, so it is no error.
+ * @param {string} text
+ */
+const unknownFeature = (text) => /^Error with Permissions-Policy header: Unrecognized feature: '[\w-]+'\.$/.test(text);
+
+/**
  * Collects console errors, uncaught exceptions, CSP violations and every request a page makes.
  * @param {Awaited<ReturnType<typeof launchChrome>>['page']} page
  */
@@ -245,7 +296,7 @@ export async function watchPage(page) {
   page.on((msg) => {
     if (msg.method === 'Runtime.exceptionThrown') errors.push(`exception: ${msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text}`);
     if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') errors.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(' ')}`);
-    if (msg.method === 'Log.entryAdded' && (msg.params.entry.level === 'error' || msg.params.entry.source === 'security')) errors.push(`log: ${msg.params.entry.text}`);
+    if (msg.method === 'Log.entryAdded' && (msg.params.entry.level === 'error' || msg.params.entry.source === 'security') && !unknownFeature(msg.params.entry.text)) errors.push(`log: ${msg.params.entry.text}`);
     if (msg.method === 'Network.requestWillBeSent') requests.push(msg.params.request.url);
   });
   return { errors, requests };
