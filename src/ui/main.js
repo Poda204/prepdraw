@@ -8,7 +8,7 @@ import { cuesFrom, takeCues, view } from '../engine/clock.js';
 import { customPreset, getPreset, listPresets, ruleInfo } from '../engine/formats.js';
 import { BankError, drawTopics, mergeTopics, normalizeTags, parseTopics, readTopicFile, removeTopic, restoreTopic, topicId, topicKey } from '../engine/bank.js';
 import { newRoundId, roundAverage, setNotes, setScore, trend } from '../engine/ballot.js';
-import { MESSAGES, openStore } from '../engine/store.js';
+import { MESSAGES, PREFIX, openStore } from '../engine/store.js';
 import { exportFileName, toCSV, toJSON } from '../engine/export.js';
 import { STARTER, starterTags } from '../engine/starter.js';
 import { makeAnnouncer } from './announcer.js';
@@ -58,6 +58,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 const app = {
   /** @type {any} */ store: null,
   /** @type {any} */ settings: { ...DEFAULT_SETTINGS },
+  /** @type {{seen: string | null, patch: any}} */ unsavedSettings: { seen: null, patch: {} },
   /** @type {any[]} */ bank: [],
   /** @type {any[]} */ rounds: [],
   /** @type {any} */ round: null,
@@ -91,11 +92,17 @@ function warn(message) {
 
 function saveSettings(patch) {
   app.settings = { ...app.settings, ...patch };
+  let seen = null;
+  // A change that failed to save goes along with the next one, unless another tab or Delete all changed what is stored.
+  const kept = () => (seen !== null && seen === app.unsavedSettings.seen ? app.unsavedSettings.patch : {});
   try {
     // Keep this tab's controls local, but preserve choices saved by other tabs.
-    const stored = normalizeSettings(app.store.settings.get());
-    app.store.settings.set({ ...stored, ...patch });
+    const stored = app.store.settings.get();
+    seen = JSON.stringify(stored);
+    app.store.settings.set({ ...normalizeSettings(stored), ...kept(), ...patch });
+    app.unsavedSettings = { seen: null, patch: {} };
   } catch (e) {
+    app.unsavedSettings = { seen, patch: { ...kept(), ...patch } };
     warn(e && e.message ? e.message : MESSAGES.unavailable);
   }
 }
@@ -1670,6 +1677,7 @@ async function wipe() {
   app.recordingIds = new Set();
   app.highlight = '';
   app.settings = { ...DEFAULT_SETTINGS };
+  app.unsavedSettings = { seen: null, patch: {} };
   applyLook();
   byId('format-list').dataset.built = 'false';
   renderOffline(workerGone ? 'removed' : app.offline);
@@ -1896,6 +1904,8 @@ function wire() {
   window.addEventListener('pageshow', wake);
   document.addEventListener('resume', wake);
   window.addEventListener('storage', (e) => {
+    // Another tab saved settings or deleted everything: its choice is the newer one.
+    if (e.key === null || e.key === `${PREFIX}settings`) app.unsavedSettings = { seen: null, patch: {} };
     if (app.round && app.store.current.taken(e.key)) saveRound();
   });
   byId('deal').addEventListener('click', () => deal());
