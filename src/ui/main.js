@@ -281,8 +281,9 @@ function readCustom() {
   const num = (id) => Number(byId(id).value);
   const next = customPreset(formats, {
     draw: num('c-draw'),
-    prepSeconds: num('c-prep') * 60,
-    speechMaxSeconds: num('c-speech') * 60,
+    // Whole minutes, as the two fields show them.
+    prepSeconds: Math.round(num('c-prep')) * 60,
+    speechMaxSeconds: Math.round(num('c-speech')) * 60,
     graceSeconds: num('c-grace'),
   });
   saveSettings({ custom: { draw: next.draw, choose: 1, prepSeconds: next.prepSeconds, speechMaxSeconds: next.speechMaxSeconds, graceSeconds: next.graceSeconds } });
@@ -362,7 +363,8 @@ function tagCounts() {
 function drawTags(preset) {
   const pick = app.settings.drawFrom;
   if (pick === 'all') return [];
-  if (pick && pick !== 'auto') return app.bank.some((t) => t.tags.includes(pick)) ? [pick] : [];
+  // A picked tag that no topic has any more counts as "auto", which is what the list then shows.
+  if (pick && pick !== 'auto' && app.bank.some((t) => t.tags.includes(pick))) return [pick];
   const natural = PRESET_TAG[preset.id];
   if (!natural) return [];
   const n = app.bank.filter((t) => t.tags.includes(natural)).length;
@@ -1302,6 +1304,7 @@ function abandon(what) {
   app.decisionTicker = null;
   app.round = null;
   saveRound();
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined);
   renderRound();
   focusTitle('setup-title');
   toast(what === 'discard' ? 'Round discarded.' : 'Round abandoned.', async () => {
@@ -1850,10 +1853,20 @@ function bindSettings() {
 
 function onKey(e) {
   if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+  // A key held down repeats, and each step moves the focus to the next button. Only a new press counts, or one long
+  // press on Finish prep would also start the speech and stop it.
+  if (e.repeat && (e.key === ' ' || e.key === 'Enter') && e.target instanceof Element && e.target.closest('button')) {
+    e.preventDefault();
+    return;
+  }
   if (typingInto(e.target, e.key)) return;
   if (app.view !== 'round' || app.busy) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const p = phase();
+  if (e.repeat) {
+    if (k === ' ' && (p === 'prep' || p === 'speech')) e.preventDefault();
+    return;
+  }
   let handled = true;
   if (p === 'setup' && k === 'd' && !byId('deal').disabled) deal();
   else if (p === 'draw' && /^[1-9]$/.test(k) && Number(k) <= app.round.cards.length) choose(Number(k) - 1);

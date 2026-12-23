@@ -1297,3 +1297,155 @@ test('a 1-minute custom speech shows "1 minute to go" on the time card', { skip,
     await chrome.close();
   }
 });
+
+/** Holds a key down: one press, then the repeats the keyboard sends until it is let go. */
+async function hold(page, key, code, keyCode, text) {
+  const base = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
+  for (let i = 0; i < 6; i += 1) await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base, text, unmodifiedText: text, autoRepeat: i > 0 });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+}
+
+test('a key held down counts as one press: Finish prep does not run on into the speech and the ballot', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const shown = () => page.evaluate(`[...document.querySelectorAll('[data-screen]')].find((s) => !s.hidden).dataset.screen`);
+  try {
+    await toSpeech(page);
+    await click(page, '#speech-abandon');
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length > 0`);
+    await click(page, '.card[data-index="0"]');
+    await wait(page, `!document.getElementById('screen-prep').hidden`);
+    await page.evaluate(`document.getElementById('prep-finish').focus()`);
+    await hold(page, 'Enter', 'Enter', 13, '\r');
+    assert.equal(await shown(), 'speech');
+    assert.equal(await page.evaluate(`document.getElementById('speech-start').hidden`), false, 'the speech has not started');
+    // Space with the focus on the page starts the speech, and only that.
+    await page.evaluate('document.activeElement.blur()');
+    await hold(page, ' ', 'Space', 32, ' ');
+    assert.equal(await shown(), 'speech');
+    assert.equal(await page.evaluate(`document.getElementById('speech-stop').hidden`), false, 'the speech is running');
+    await press(page, ' ');
+    assert.equal(await shown(), 'ballot', 'a new press stops it');
+    assert.deepEqual(await pageErrors(page), []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('part of a minute in the Custom numbers is rounded, so the round is as long as the fields say', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await click(page, '#empty-starter');
+    await wait(page, `!document.getElementById('deal').disabled`);
+    await click(page, '#format-custom');
+    for (const [id, value] of [['c-prep', '1.5'], ['c-speech', '2.5']]) await page.evaluate(`(() => { const e = document.getElementById('${id}'); e.value = '${value}'; e.dispatchEvent(new Event('change')); })()`);
+    assert.deepEqual(await page.evaluate(`['c-prep', 'c-speech'].map((id) => document.getElementById(id).value)`), ['2', '3']);
+    await click(page, '#deal');
+    await wait(page, `document.querySelectorAll('.card:not(:disabled)').length > 0`);
+    await click(page, '.card[data-index="0"]');
+    await wait(page, `!document.getElementById('screen-prep').hidden`);
+    assert.equal(await text(page, 'prep-format'), 'Custom. 2:00 to prepare.');
+    await click(page, '#prep-finish');
+    assert.equal(await text(page, 'speech-clock'), '3:00');
+    assert.equal(await text(page, 'timecard-big'), '3');
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('when the picked tag is gone from the bank, the deal draws from what the list shows', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  const from = () => page.evaluate(`document.getElementById('draw-from').selectedOptions[0].text`);
+  try {
+    await click(page, '#empty-starter');
+    await wait(page, `!document.getElementById('deal').disabled`);
+    await page.evaluate(`document.getElementById('t-tags').value = 'mine'`);
+    await addTopics(page, ['Is this the only one of mine?'], 41);
+    await page.evaluate(`location.hash = '#round'`);
+    await wait(page, `!document.getElementById('view-round').hidden`);
+    await page.evaluate(`(() => { const e = document.getElementById('draw-from'); e.value = 'mine'; e.dispatchEvent(new Event('change')); })()`);
+    assert.equal(await from(), 'Tagged mine, 1 topic');
+    await page.evaluate(`location.hash = '#topics'`);
+    await wait(page, `!document.getElementById('view-topics').hidden`);
+    await page.evaluate(`[...document.querySelectorAll('#t-list li')].find((l) => l.textContent.includes('only one of mine')).querySelector('button').click()`);
+    await wait(page, `document.querySelectorAll('#t-list li').length === 40`);
+    await page.evaluate(`location.hash = '#round'`);
+    await wait(page, `!document.getElementById('view-round').hidden`);
+    assert.match(await from(), /^Matched to the format: informative/);
+    const strays = await page.evaluate(`(async () => {
+      const { STARTER, starterTags } = await import(new URL('../js/engine/starter.js', location.href).href);
+      const other = new Set(STARTER.topics.filter((q) => !starterTags(q).includes('informative')).map((q) => q.text));
+      const found = [];
+      for (let i = 0; i < 8; i += 1) {
+        document.getElementById(i ? 'redeal' : 'deal').click();
+        const until = Date.now() + 5000;
+        while (document.querySelectorAll('.card:not(:disabled)').length < 5 || document.querySelector('#deal').offsetParent) {
+          if (Date.now() > until) throw new Error('the deal did not finish');
+          await new Promise((ok) => setTimeout(ok, 20));
+        }
+        await new Promise((ok) => setTimeout(ok, 20));
+        for (const c of document.querySelectorAll('.card-text')) if (other.has(c.textContent)) found.push(c.textContent);
+      }
+      return found;
+    })()`);
+    assert.deepEqual(strays, []);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('abandoning a speech leaves full screen, as Stop does', { skip, timeout: 60000 }, async () => {
+  const { chrome, page } = await openRoom();
+  try {
+    await toSpeech(page);
+    await mouseClick(page, '#speech-full');
+    await wait(page, '!!document.fullscreenElement');
+    await click(page, '#speech-abandon');
+    await wait(page, `!document.getElementById('screen-setup').hidden`);
+    await wait(page, '!document.fullscreenElement', 3000);
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('on a narrow phone a long word, a long tag and the Topics form stay inside the screen', { skip, timeout: 60000 }, async () => {
+  // Every box and every line of text that ends past the edge of the screen, or of the Add topics panel.
+  const PAST_THE_EDGE = `(() => {
+    const out = [];
+    const view = document.querySelector('[data-view]:not([hidden])');
+    const panel = view.querySelector('.panel');
+    for (const e of view.querySelectorAll('*')) {
+      if (e.getClientRects().length === 0 || e.closest('.visually-hidden')) continue;
+      const rects = [e.getBoundingClientRect()];
+      for (const n of e.childNodes) if (n.nodeType === 3 && n.textContent.trim()) { const r = document.createRange(); r.selectNodeContents(n); rects.push(...r.getClientRects()); }
+      const edge = panel && panel !== e && panel.contains(e) ? panel.getBoundingClientRect().right : document.documentElement.clientWidth;
+      if (rects.some((r) => r.right > edge + 1)) out.push(view.id + ' ' + e.tagName.toLowerCase() + (e.id ? '#' + e.id : '.' + e.className));
+    }
+    return out;
+  })()`;
+  const { chrome, page } = await openRoom({ width: 320 });
+  const LONG_TAG = 'w'.repeat(32);
+  const problems = [];
+  try {
+    await page.evaluate(`document.getElementById('t-tags').value = '${LONG_TAG}'`);
+    await addTopics(page, [`Is https://example.org/${'made-up'.repeat(12).replaceAll('-', '')} an invented address?`], 1);
+    problems.push(...(await page.evaluate(PAST_THE_EDGE)));
+    await page.evaluate(`location.hash = '#round'`);
+    await wait(page, `!document.getElementById('view-round').hidden`);
+    await click(page, '#format-custom');
+    await page.evaluate(`(() => { const e = document.getElementById('c-draw'); e.value = '1'; e.dispatchEvent(new Event('change')); const s = document.getElementById('draw-from'); s.value = '${LONG_TAG}'; s.dispatchEvent(new Event('change')); })()`);
+    problems.push(...(await page.evaluate(PAST_THE_EDGE)));
+    await toSpeech(page);
+    problems.push(...(await page.evaluate(PAST_THE_EDGE)));
+    await click(page, '#speech-start');
+    await click(page, '#speech-stop');
+    problems.push(...(await page.evaluate(PAST_THE_EDGE)));
+    await page.evaluate(`(() => { const e = document.getElementById('b-notes'); e.value = 'n'.repeat(90); e.dispatchEvent(new Event('input')); })()`);
+    await click(page, '#ballot-save');
+    await wait(page, `document.querySelectorAll('#log-rows tr').length === 1`);
+    problems.push(...(await page.evaluate(PAST_THE_EDGE)));
+    assert.deepEqual(problems, []);
+  } finally {
+    await chrome.close();
+  }
+});
